@@ -1,120 +1,122 @@
-# RAG Médico en Español
+# Spanish Medical RAG
 
-Microservicio de recuperación de información médica con RAG y un agente de
-tool-calling, en español. Expone una API HTTP pensada para que un chatbot o
-asistente médico ya existente delegue en ella la búsqueda de información.
+Retrieval service for medical information in Spanish: semantic search over
+pgvector plus a tool-calling agent on Claude. It exposes an HTTP API so an
+existing chatbot or assistant can delegate information lookup to it.
 
-Está separado del backend principal a propósito: el ecosistema de RAG y
-embeddings vive en Python, y aislar esta capa permite desplegarla y escalarla
-sin tocar el servicio que atiende a los usuarios.
+It is deliberately separate from the main backend: the RAG and embedding
+ecosystem lives in Python, and isolating this layer means it can be deployed
+and scaled without touching the service that handles users.
 
 ```
-tu chatbot / backend
+your chatbot / backend
        │
        ▼
-   HTTP  ──▶  este servicio (FastAPI)
+   HTTP  ──▶  this service (FastAPI)
                      │
               ┌──────┴───────┐
               ▼              ▼
      pgvector (Postgres)   Claude Sonnet
-     búsqueda coseno       loop de herramientas
-     índice HNSW
+     cosine search         tool-calling loop
+     HNSW index
 ```
 
-## Qué hace
+> The API, the prompts and the seed content are in Spanish by design — the
+> target users are Spanish-speaking. Code comments are in Spanish as well.
 
-1. **Ingesta** — parte el contenido médico en chunks respetando los encabezados,
-   genera embeddings y los guarda en `pgvector`. Idempotente por fuente.
-2. **Retrieval** — búsqueda por distancia coseno con índice HNSW, top-k con
-   umbral de distancia para descartar lo irrelevante.
-3. **Agente** — loop de tool-calling sobre Claude con tres herramientas
-   (`buscar_informacion`, `consultar_historial_paciente`, `agendar_recordatorio`).
-   El modelo decide qué usar y cuántas veces; el loop corta a los 6 pasos.
-4. **Métricas** — cada consulta se registra con latencia, chunks usados, pasos
-   del agente y tokens. `/metricas` devuelve p50 y p95.
+## What it does
 
-## Decisiones técnicas
+1. **Ingestion** — splits content into chunks along Markdown headings, embeds
+   them and stores them in `pgvector`. Idempotent per source.
+2. **Retrieval** — cosine distance search with an HNSW index, top-k with a
+   distance threshold that drops irrelevant matches.
+3. **Agent** — a tool-calling loop on Claude with three tools (search the
+   knowledge base, look up patient history, schedule a reminder). The model
+   decides which to use and how often; the loop stops at 6 steps.
+4. **Metrics** — every query logs latency, chunks used, agent steps and tokens.
+   `/metricas` returns p50 and p95.
 
-**pgvector y no Pinecone/Qdrant.** El proyecto ya corre sobre Postgres. pgvector
-es una extensión del mismo servidor: cero infraestructura nueva, cero vendor
-adicional, los chunks viven junto a los datos de la aplicación y se respaldan con
-el mismo `pg_dump`. Un servicio vectorial dedicado se justifica a partir de
-millones de vectores o cuando hace falta filtrado por metadatos a gran escala;
-no es el caso.
+## Design decisions
 
-**HNSW y no IVFFlat.** IVFFlat necesita datos representativos para entrenar sus
-listas, y aquí el contenido se carga de forma incremental. HNSW se construye
-incremental y no degrada con las ingestas nuevas. Cuesta más RAM y escritura más
-lenta, irrelevante a este volumen.
+**pgvector over Pinecone/Qdrant.** The project already runs on Postgres.
+pgvector is an extension of that same server: no new infrastructure, no extra
+vendor, chunks live next to application data and are backed up by the same
+`pg_dump`. A dedicated vector service earns its place at millions of vectors,
+or when large-scale metadata filtering is needed. Neither applies here.
 
-**fastembed (ONNX) y no sentence-transformers.** sentence-transformers arrastra
-PyTorch, ~2 GB de imagen y un arranque frío muy lento. fastembed corre el mismo
-modelo en ONNX sobre CPU y el modelo quantizado pesa ~120 MB. Para una imagen de
-contenedor que tiene que arrancar rápido, es la diferencia entre viable y no.
+**HNSW over IVFFlat.** IVFFlat needs representative data to train its lists,
+and here content is loaded incrementally. HNSW builds incrementally and does
+not degrade as new content is ingested. It costs more RAM and slower writes —
+irrelevant at this volume.
 
-**Embeddings locales y no API.** Costo de API por embedding: cero. En la ingesta
-inicial de contenido completo eso es la diferencia entre unos dólares y nada, y
-elimina una dependencia externa del camino crítico.
+**fastembed (ONNX) over sentence-transformers.** sentence-transformers pulls in
+PyTorch: ~2 GB of image and a very slow cold start. fastembed runs the same
+model through ONNX on CPU, and the quantized model is ~120 MB. For a container
+image that has to start fast, that is the difference between viable and not.
 
-**Modelo multilingüe.** Todo el contenido y todas las consultas son en español.
-`paraphrase-multilingual-MiniLM-L12-v2`, 384 dimensiones.
+**Local embeddings over an API.** API cost per embedding: zero. On a full
+initial ingestion that is the difference between a few dollars and nothing, and
+it removes an external dependency from the critical path.
 
-**Encabezado dentro del embedding.** Un chunk que dice "Tomar cada 8 horas" no
-recupera para "dosis de paracetamol" si pierde su encabezado. Se guarda aparte y
-se concatena antes de embeber.
+**Multilingual model.** All content and all queries are in Spanish.
+`paraphrase-multilingual-MiniLM-L12-v2`, 384 dimensions.
 
-**Umbral de distancia.** Sin umbral, una pregunta fuera de tema recupera los k
-chunks menos malos y el modelo responde con ellos como si fueran relevantes. Es
-preferible contexto vacío a contexto falso, y en contenido médico no es una
-preferencia estética.
+**Heading inside the embedding.** A chunk reading "take every 8 hours" will not
+match "paracetamol dosage" once it loses its heading. The heading is stored
+separately and concatenated before embedding.
 
-## Pruebas
+**Distance threshold.** Without one, an off-topic question retrieves the k
+least-bad chunks and the model answers from them as if they were relevant. An
+empty context beats a false one — and with medical content that is not an
+aesthetic preference.
+
+## Tests
 
 ```bash
-python -m tests.test_pipeline                      # plomería, sin red ni API
-EMBEDDER=fastembed python -m tests.test_pipeline   # + calidad del retrieval
+python -m tests.test_pipeline                      # plumbing: no network, no API spend
+EMBEDDER=fastembed python -m tests.test_pipeline   # + retrieval quality
 ```
 
-La suite corre con `EMBEDDER=hashing`, un embedder determinista sin descargas,
-y verifica el schema, el índice, el INSERT de vectores, la búsqueda con `<=>`,
-la monotonía del orden, la idempotencia de la ingesta, el loop del agente, el
-corte por presupuesto de pasos y la degradación cuando una herramienta falla.
+The suite runs with `EMBEDDER=hashing`, a deterministic embedder that downloads
+nothing, and verifies the schema, the index, vector inserts, search via `<=>`,
+monotonic ordering, ingestion idempotency, the agent loop, the step budget and
+graceful degradation when a tool fails.
 
-Lo que ese embedder **no** puede verificar es la calidad semántica. Medido: con
-hashing, la pregunta "cuánto paracetamol puede tomar un adulto" deja el chunk de
-Paracetamol en 3er lugar, y una pregunta fuera de tema puntúa mejor que una en
-tema. Es el comportamiento esperado de un hash sin semántica, y por eso las
-pruebas de calidad solo corren con el modelo real.
+What that embedder **cannot** verify is semantic quality. Measured: with
+hashing, the question "how much paracetamol can an adult take" leaves the
+Paracetamol chunk in 3rd place, and an off-topic question scores better than an
+on-topic one. That is expected from a hash with no semantics, which is why the
+quality tests only run with the real model.
 
-### Resultados de la última corrida
+### Last run
 
 ```
 embedder=hashing dim=384
-[ok] chunking: 7 chunks, encabezados preservados
-[ok] ingesta idempotente: 7 chunks tras dos corridas
-[ok] búsqueda vectorial: 3.4 ms, 5 resultados, orden monótono
-[--] calidad del retrieval: OMITIDA (requiere EMBEDDER=fastembed)
-[ok] umbral fuera de tema
-[ok] agente: 2 pasos, herramientas=['buscar_informacion'], chunks=5, tokens=200/100
-[ok] presupuesto de pasos respetado: cortó en 6
-[ok] herramienta caída se degrada a tool_result de error
-[ok] contexto vacío es explícito
-TODO VERDE
+[ok] chunking: 7 chunks, headings preserved
+[ok] idempotent ingestion: 7 chunks after two runs
+[ok] vector search: 3.4 ms, 5 results, monotonic order
+[--] retrieval quality: SKIPPED (requires EMBEDDER=fastembed)
+[ok] off-topic threshold
+[ok] agent: 2 steps, tools=['buscar_informacion'], chunks=5, tokens=200/100
+[ok] step budget respected: stopped at 6
+[ok] failing tool degrades to an error tool_result
+[ok] empty context is explicit
+ALL GREEN
 ```
 
-Latencia de búsqueda medida sobre 7 chunks: **3–6 ms**. No es un número
-representativo: hay que volver a medirlo con el corpus completo.
+Search latency measured over 7 chunks: **3–6 ms**. Not a representative number —
+it has to be measured again against a full corpus.
 
-## Correr local
+## Running locally
 
-Con Docker:
+With Docker:
 
 ```bash
-cp .env.example .env        # llenar ANTHROPIC_API_KEY
+cp .env.example .env        # set ANTHROPIC_API_KEY
 docker compose up --build
 ```
 
-Sin Docker, contra un Postgres existente:
+Without Docker, against an existing Postgres:
 
 ```bash
 pip install -r requirements.txt
@@ -124,16 +126,16 @@ uvicorn app.main:app --reload
 
 ## Endpoints
 
-| Método | Ruta | Para qué |
+| Method | Path | Purpose |
 |---|---|---|
-| GET | `/salud` | Estado, modelo activo, chunks cargados |
-| POST | `/ingestar` | Cargar un documento markdown |
-| POST | `/buscar` | Retrieval crudo, sin LLM |
-| POST | `/consultar` | RAG + agente, respuesta final |
-| GET | `/metricas` | p50 / p95 de latencia y tokens |
+| GET | `/salud` | Health: active model, chunks loaded |
+| POST | `/ingestar` | Ingest a Markdown document |
+| POST | `/buscar` | Raw retrieval, no LLM |
+| POST | `/consultar` | RAG + agent, final answer |
+| GET | `/metricas` | p50 / p95 latency and tokens |
 
-`/buscar` existe para poder evaluar el retrieval por separado: si el chunk
-correcto no aparece ahí, el problema no está en el prompt.
+`/buscar` exists so retrieval can be evaluated on its own: if the right chunk
+does not show up there, the problem is not the prompt.
 
 ```bash
 curl -X POST localhost:8000/ingestar -H 'Content-Type: application/json' \
@@ -145,39 +147,43 @@ curl -X POST localhost:8000/consultar -H 'Content-Type: application/json' \
   -d '{"pregunta":"¿cuánto paracetamol puedo tomar?","paciente_id":"123"}'
 ```
 
-## Desplegar en AWS
+## Deploying to AWS
 
-Lambda con imagen de contenedor. A este volumen entra en la capa gratuita
-(1 M de invocaciones y 400 000 GB-segundo al mes). **Cifras estimadas, no
-facturadas todavía.**
+Lambda with a container image. At this volume it fits the free tier (1M
+invocations and 400,000 GB-seconds per month). **Estimated figures, not yet
+billed.**
 
 ```bash
-aws ecr create-repository --repository-name rag-medico
-aws ecr get-login-password | docker login --username AWS --password-stdin "$CUENTA.dkr.ecr.$REGION.amazonaws.com"
-docker build -t rag-medico .
-docker tag rag-medico "$CUENTA.dkr.ecr.$REGION.amazonaws.com/rag-medico:latest"
-docker push "$CUENTA.dkr.ecr.$REGION.amazonaws.com/rag-medico:latest"
+aws ecr create-repository --repository-name spanish-medical-rag
+aws ecr get-login-password | docker login --username AWS --password-stdin "$ACCOUNT.dkr.ecr.$REGION.amazonaws.com"
+docker build -t spanish-medical-rag .
+docker tag spanish-medical-rag "$ACCOUNT.dkr.ecr.$REGION.amazonaws.com/spanish-medical-rag:latest"
+docker push "$ACCOUNT.dkr.ecr.$REGION.amazonaws.com/spanish-medical-rag:latest"
 ```
 
-La imagen usa `uvicorn` como CMD. Para Lambda hay que añadir el AWS Lambda Web
-Adapter como extensión y dejar que traduzca el evento a HTTP, o cambiar el CMD
-por el Runtime Interface Client. La misma imagen corre sin cambios en Cloud Run,
-App Runner, Fargate o cualquier PaaS que acepte contenedores.
+The image uses `uvicorn` as its CMD. For Lambda, add the AWS Lambda Web Adapter
+as an extension and let it translate the event into HTTP, or swap the CMD for
+the Runtime Interface Client. The same image runs unchanged on Cloud Run, App
+Runner, Fargate, or any PaaS that accepts containers.
 
-`DATABASE_URL` y `ANTHROPIC_API_KEY` van en Secrets Manager, no en variables de
-entorno de la función.
+`DATABASE_URL` and `ANTHROPIC_API_KEY` belong in Secrets Manager, not in the
+function's environment variables.
 
-## Pendiente
+## Roadmap
 
-- [ ] Implementar `consultar_historial_paciente` contra tu propia base de pacientes
-- [ ] Implementar `agendar_recordatorio` contra tu sistema de recordatorios
-- [ ] Calibrar `MAX_DISTANCE` con el corpus real y el modelo real
-- [ ] Reemplazar `seed/contenido_medico.md` por contenido revisado por un médico
-- [ ] Set de evaluación de retrieval: pares pregunta/chunk esperado, y medir
-      recall@5 en cada cambio de modelo o de chunking
-- [ ] Caché de embeddings de consultas repetidas
+- [ ] Implement patient-history lookup against a real patient store
+- [ ] Implement reminder scheduling against a real reminder system
+- [ ] Calibrate `MAX_DISTANCE` against the real corpus and the real model
+- [ ] Replace `seed/contenido_medico.md` with clinician-reviewed content
+- [ ] Retrieval eval set: question/expected-chunk pairs, measuring recall@5 on
+      every model or chunking change
+- [ ] Cache embeddings for repeated queries
 
-## Aviso
+## Disclaimer
 
-El contenido en `seed/` es de ejemplo y no es material clínico validado. El
-servicio orienta, no diagnostica ni prescribe.
+The content under `seed/` is sample text and is **not** validated clinical
+material. The service provides orientation; it does not diagnose or prescribe.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
