@@ -1,72 +1,72 @@
-"""Búsqueda por similitud en pgvector."""
+"""Similarity search over pgvector."""
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass
 
 from .config import settings
-from .db import conexion
+from .db import connection
 from .embeddings import get_embedder
 
 
 @dataclass
-class Resultado:
+class Result:
     chunk_id: int
-    titulo: str
-    fuente: str
-    encabezado: str | None
-    texto: str
-    distancia: float
+    title: str
+    source: str
+    heading: str | None
+    text: str
+    distance: float
 
     @property
-    def cita(self) -> str:
-        return f"{self.titulo} › {self.encabezado}" if self.encabezado else self.titulo
+    def citation(self) -> str:
+        return f"{self.title} › {self.heading}" if self.heading else self.title
 
 
-def buscar(pregunta: str, top_k: int | None = None) -> tuple[list[Resultado], float]:
-    """Devuelve (resultados, ms_busqueda).
+def search(question: str, top_k: int | None = None) -> tuple[list[Result], float]:
+    """Returns (results, search_ms).
 
-    `<=>` es el operador de distancia coseno de pgvector y es el que usa el
-    índice HNSW creado con vector_cosine_ops. Usar otro operador (`<->`, L2)
-    haría que el planner ignore el índice y haga seq scan.
+    `<=>` is pgvector's cosine distance operator and the one the HNSW index was
+    built for with vector_cosine_ops. Using a different operator (`<->`, L2)
+    would make the planner ignore the index and fall back to a seq scan.
     """
     top_k = top_k or settings.top_k
-    vector = get_embedder().embed_query(pregunta)
+    vector = get_embedder().embed_query(question)
 
     t0 = time.perf_counter()
-    with conexion() as conn, conn.cursor() as cur:
+    with connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT c.id, d.titulo, d.fuente, c.encabezado, c.texto,
-                   c.embedding <=> %s::vector AS distancia
+            SELECT c.id, d.title, d.source, c.heading, c.content,
+                   c.embedding <=> %s::vector AS distance
             FROM rag.chunks c
-            JOIN rag.documentos d ON d.id = c.documento_id
+            JOIN rag.documents d ON d.id = c.document_id
             ORDER BY c.embedding <=> %s::vector
             LIMIT %s
             """,
             (str(vector), str(vector), top_k),
         )
-        filas = cur.fetchall()
+        rows = cur.fetchall()
     ms = (time.perf_counter() - t0) * 1000
 
-    resultados = [
-        Resultado(
-            chunk_id=f[0], titulo=f[1], fuente=f[2],
-            encabezado=f[3], texto=f[4], distancia=float(f[5]),
+    results = [
+        Result(
+            chunk_id=r[0], title=r[1], source=r[2],
+            heading=r[3], text=r[4], distance=float(r[5]),
         )
-        for f in filas
-        # Filtrar por umbral importa: sin esto, una pregunta fuera de tema
-        # recupera los 5 chunks menos malos y el modelo responde con ellos
-        # como si fueran relevantes. Mejor contexto vacío que contexto falso.
-        if float(f[5]) <= settings.max_distance
+        for r in rows
+        # Filtering by threshold matters: without it, an off-topic question
+        # retrieves the 5 least-bad chunks and the model answers from them as
+        # if they were relevant. An empty context beats a false one.
+        if float(r[5]) <= settings.max_distance
     ]
-    return resultados, ms
+    return results, ms
 
 
-def armar_contexto(resultados: list[Resultado]) -> str:
-    """Bloque de contexto numerado, para que el modelo pueda citar la fuente."""
-    if not resultados:
-        return "(sin resultados relevantes en la base de conocimiento)"
+def build_context(results: list[Result]) -> str:
+    """A numbered context block, so the model can cite its source."""
+    if not results:
+        return "(no relevant results in the knowledge base)"
     return "\n\n".join(
-        f"[{i}] {r.cita}\n{r.texto}" for i, r in enumerate(resultados, start=1)
+        f"[{i}] {r.citation}\n{r.text}" for i, r in enumerate(results, start=1)
     )

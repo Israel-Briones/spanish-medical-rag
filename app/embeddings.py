@@ -1,16 +1,17 @@
-"""Capa de embeddings intercambiable.
+"""Pluggable embedding layer.
 
-Dos backends:
+Two backends:
 
-  fastembed  -> ONNX en CPU, sin PyTorch. Es lo que va a producción.
-                Elegido sobre sentence-transformers porque sentence-transformers
-                arrastra torch (~2 GB) y una imagen de Lambda tiene límite de 10 GB
-                pero arranca lentísimo con torch. fastembed quantizado pesa ~120 MB.
+  fastembed  -> ONNX on CPU, no PyTorch. This is what goes to production.
+                Chosen over sentence-transformers because that one drags in
+                torch (~2 GB) and, while a Lambda container image may go up to
+                10 GB, it starts painfully slowly with torch. The quantized
+                fastembed model weighs ~120 MB.
 
-  hashing    -> determinista, sin descargas ni red. Para tests y CI.
-                NO usar en producción: no tiene semántica, solo solapamiento léxico.
+  hashing    -> deterministic, no downloads, no network. For tests and CI.
+                NOT for production: it has no semantics, only lexical overlap.
 
-Se cambia con la variable EMBEDDER. El resto del código no se entera.
+Switched with the EMBEDDER variable. The rest of the code does not notice.
 """
 from __future__ import annotations
 
@@ -27,80 +28,80 @@ class Embedder(ABC):
     dim: int
 
     @abstractmethod
-    def embed_documents(self, textos: list[str]) -> list[list[float]]: ...
+    def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
 
     @abstractmethod
-    def embed_query(self, texto: str) -> list[float]: ...
+    def embed_query(self, text: str) -> list[float]: ...
 
 
 class FastEmbedEmbedder(Embedder):
-    """Modelo real. Descarga los pesos la primera vez y los cachea en disco."""
+    """The real model. Downloads the weights once and caches them on disk."""
 
-    def __init__(self, nombre_modelo: str, dim: int):
-        from fastembed import TextEmbedding  # import perezoso: tests no lo necesitan
+    def __init__(self, model_name: str, dim: int):
+        from fastembed import TextEmbedding  # lazy import: tests do not need it
 
-        self._modelo = TextEmbedding(model_name=nombre_modelo)
+        self._model = TextEmbedding(model_name=model_name)
         self.dim = dim
-        # Los modelos familia E5 exigen prefijos distintos para documento y consulta.
-        # paraphrase-multilingual no los usa. Esto evita el bug silencioso de
-        # mezclar ambos y degradar el recall sin que nada falle.
-        self._es_e5 = "e5" in nombre_modelo.lower()
+        # E5-family models require different prefixes for documents and queries.
+        # paraphrase-multilingual does not use them. This guards against the
+        # silent bug of mixing both and degrading recall with nothing failing.
+        self._is_e5 = "e5" in model_name.lower()
 
-    def embed_documents(self, textos: list[str]) -> list[list[float]]:
-        if self._es_e5:
-            textos = [f"passage: {t}" for t in textos]
-        return [v.tolist() for v in self._modelo.embed(textos)]
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        if self._is_e5:
+            texts = [f"passage: {t}" for t in texts]
+        return [v.tolist() for v in self._model.embed(texts)]
 
-    def embed_query(self, texto: str) -> list[float]:
-        if self._es_e5:
-            texto = f"query: {texto}"
-        return next(iter(self._modelo.embed([texto]))).tolist()
+    def embed_query(self, text: str) -> list[float]:
+        if self._is_e5:
+            text = f"query: {text}"
+        return next(iter(self._model.embed([text]))).tolist()
 
 
 class HashingEmbedder(Embedder):
-    """Hashing de n-gramas de palabras a un vector fijo, normalizado L2.
+    """Hashes word n-grams into a fixed vector, L2-normalized.
 
-    Determinista y sin red. Reproduce el contrato del embedder real
-    (misma dimensión, vectores unitarios) para poder probar schema,
-    índice, búsqueda y ranking sin descargar pesos.
+    Deterministic and offline. It reproduces the real embedder's contract
+    (same dimension, unit vectors) so schema, index, search and ordering can
+    be tested without downloading weights.
     """
 
     def __init__(self, dim: int):
         self.dim = dim
 
     @staticmethod
-    def _tokens(texto: str) -> list[str]:
-        palabras = re.findall(r"\w+", texto.lower(), flags=re.UNICODE)
-        unigramas = palabras
-        bigramas = [f"{a}_{b}" for a, b in zip(palabras, palabras[1:])]
-        return unigramas + bigramas
+    def _tokens(text: str) -> list[str]:
+        words = re.findall(r"\w+", text.lower(), flags=re.UNICODE)
+        unigrams = words
+        bigrams = [f"{a}_{b}" for a, b in zip(words, words[1:])]
+        return unigrams + bigrams
 
-    def _vector(self, texto: str) -> list[float]:
+    def _vector(self, text: str) -> list[float]:
         v = [0.0] * self.dim
-        for tok in self._tokens(texto):
+        for tok in self._tokens(text):
             h = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
             idx = int.from_bytes(h[:4], "big") % self.dim
-            signo = 1.0 if h[4] & 1 else -1.0
-            v[idx] += signo
-        norma = math.sqrt(sum(x * x for x in v))
-        if norma == 0.0:
-            # Vector nulo rompe la distancia coseno en pgvector. Se ancla a un eje.
+            sign = 1.0 if h[4] & 1 else -1.0
+            v[idx] += sign
+        norm = math.sqrt(sum(x * x for x in v))
+        if norm == 0.0:
+            # A zero vector breaks cosine distance in pgvector. Anchor to an axis.
             v[0] = 1.0
             return v
-        return [x / norma for x in v]
+        return [x / norm for x in v]
 
-    def embed_documents(self, textos: list[str]) -> list[list[float]]:
-        return [self._vector(t) for t in textos]
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [self._vector(t) for t in texts]
 
-    def embed_query(self, texto: str) -> list[float]:
-        return self._vector(texto)
+    def embed_query(self, text: str) -> list[float]:
+        return self._vector(text)
 
 
 @lru_cache(maxsize=1)
 def get_embedder() -> Embedder:
-    """Singleton. Cargar el modelo en cada request costaría ~2 s por llamada."""
+    """Singleton. Loading the model per request would cost ~2 s per call."""
     if settings.embedder == "hashing":
         return HashingEmbedder(settings.embedding_dim)
     if settings.embedder == "fastembed":
         return FastEmbedEmbedder(settings.embedding_model, settings.embedding_dim)
-    raise ValueError(f"EMBEDDER desconocido: {settings.embedder!r}")
+    raise ValueError(f"Unknown EMBEDDER: {settings.embedder!r}")

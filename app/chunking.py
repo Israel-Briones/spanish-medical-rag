@@ -1,89 +1,89 @@
-"""Partido de texto en chunks.
+"""Splitting text into chunks.
 
-Decisión: partir por encabezado Markdown primero y solo después por tamaño.
-Un chunk que cruza dos secciones ("Dosis de paracetamol" + "Contraindicaciones
-de ibuprofeno") recupera mal y, en contenido médico, mezclar secciones es
-peligroso, no solo impreciso. El encabezado se guarda aparte y se vuelve a
-pegar al texto antes de embeber, para que el chunk no pierda su contexto.
+Decision: split on Markdown headings first, and only then by size. A chunk
+spanning two sections ("Paracetamol dosage" + "Ibuprofen contraindications")
+retrieves badly, and with medical content mixing sections is dangerous, not
+merely imprecise. The heading is kept separately and prepended to the text
+before embedding, so the chunk does not lose its context.
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 
-ENCABEZADO = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
+HEADING = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
 
 
 @dataclass
 class Chunk:
-    orden: int
-    encabezado: str | None
-    texto: str
+    ordinal: int
+    heading: str | None
+    text: str
 
     @property
-    def texto_para_embeber(self) -> str:
-        """El encabezado entra al embedding; si no, un chunk que dice
-        'Tomar cada 8 horas' no recupera para 'dosis de paracetamol'."""
-        return f"{self.encabezado}\n\n{self.texto}" if self.encabezado else self.texto
+    def text_to_embed(self) -> str:
+        """The heading goes into the embedding; otherwise a chunk reading
+        'take every 8 hours' never matches 'paracetamol dosage'."""
+        return f"{self.heading}\n\n{self.text}" if self.heading else self.text
 
 
-def _secciones(markdown: str) -> list[tuple[str | None, str]]:
-    cortes = [(m.start(), m.group(2).strip()) for m in ENCABEZADO.finditer(markdown)]
-    if not cortes:
+def _sections(markdown: str) -> list[tuple[str | None, str]]:
+    cuts = [(m.start(), m.group(2).strip()) for m in HEADING.finditer(markdown)]
+    if not cuts:
         return [(None, markdown.strip())]
 
-    secciones: list[tuple[str | None, str]] = []
-    preambulo = markdown[: cortes[0][0]].strip()
-    if preambulo:
-        secciones.append((None, preambulo))
+    sections: list[tuple[str | None, str]] = []
+    preamble = markdown[: cuts[0][0]].strip()
+    if preamble:
+        sections.append((None, preamble))
 
-    for i, (pos, titulo) in enumerate(cortes):
-        fin = cortes[i + 1][0] if i + 1 < len(cortes) else len(markdown)
-        cuerpo = markdown[pos:fin]
-        cuerpo = ENCABEZADO.sub("", cuerpo, count=1).strip()
-        if cuerpo:
-            secciones.append((titulo, cuerpo))
-    return secciones
+    for i, (pos, title) in enumerate(cuts):
+        end = cuts[i + 1][0] if i + 1 < len(cuts) else len(markdown)
+        body = markdown[pos:end]
+        body = HEADING.sub("", body, count=1).strip()
+        if body:
+            sections.append((title, body))
+    return sections
 
 
-def _partir_por_tamano(texto: str, maximo: int, solape: int) -> list[str]:
-    """Corta en frontera de párrafo, y si un párrafo solo ya excede el máximo,
-    en frontera de oración. Nunca a media palabra."""
-    if len(texto) <= maximo:
-        return [texto]
+def _split_by_size(text: str, maximum: int, overlap: int) -> list[str]:
+    """Cuts on a paragraph boundary, and if a single paragraph already exceeds
+    the maximum, on a sentence boundary. Never mid-word."""
+    if len(text) <= maximum:
+        return [text]
 
-    unidades: list[str] = []
-    for parrafo in re.split(r"\n\s*\n", texto):
-        parrafo = parrafo.strip()
-        if not parrafo:
+    units: list[str] = []
+    for paragraph in re.split(r"\n\s*\n", text):
+        paragraph = paragraph.strip()
+        if not paragraph:
             continue
-        if len(parrafo) <= maximo:
-            unidades.append(parrafo)
+        if len(paragraph) <= maximum:
+            units.append(paragraph)
         else:
-            unidades.extend(
-                o.strip() for o in re.split(r"(?<=[.!?])\s+", parrafo) if o.strip()
+            units.extend(
+                s.strip() for s in re.split(r"(?<=[.!?])\s+", paragraph) if s.strip()
             )
 
-    piezas: list[str] = []
-    actual = ""
-    for u in unidades:
-        candidato = f"{actual}\n\n{u}" if actual else u
-        if len(candidato) <= maximo or not actual:
-            actual = candidato
+    pieces: list[str] = []
+    current = ""
+    for u in units:
+        candidate = f"{current}\n\n{u}" if current else u
+        if len(candidate) <= maximum or not current:
+            current = candidate
         else:
-            piezas.append(actual)
-            # Solape: arrastra la cola del chunk anterior para no cortar una idea
-            # justo en la frontera y perderla en los dos lados.
-            cola = actual[-solape:] if solape > 0 else ""
-            actual = f"{cola}\n\n{u}".strip() if cola else u
-    if actual:
-        piezas.append(actual)
-    return piezas
+            pieces.append(current)
+            # Overlap: carry the tail of the previous chunk so an idea cut right
+            # at the boundary is not lost on both sides.
+            tail = current[-overlap:] if overlap > 0 else ""
+            current = f"{tail}\n\n{u}".strip() if tail else u
+    if current:
+        pieces.append(current)
+    return pieces
 
 
-def partir(markdown: str, maximo: int = 900, solape: int = 150) -> list[Chunk]:
+def split(markdown: str, maximum: int = 900, overlap: int = 150) -> list[Chunk]:
     chunks: list[Chunk] = []
-    for encabezado, cuerpo in _secciones(markdown):
-        for pieza in _partir_por_tamano(cuerpo, maximo, solape):
-            chunks.append(Chunk(orden=len(chunks), encabezado=encabezado, texto=pieza))
+    for heading, body in _sections(markdown):
+        for piece in _split_by_size(body, maximum, overlap):
+            chunks.append(Chunk(ordinal=len(chunks), heading=heading, text=piece))
     return chunks

@@ -1,10 +1,10 @@
-"""Agente con loop de tool-calling sobre Claude.
+"""Agent with a tool-calling loop on Claude.
 
-Esto es lo que separa un agente de una llamada a un LLM: el modelo decide
-qué herramienta usar y cuántas veces, y el loop sigue hasta que deja de pedir
-herramientas o se agota el presupuesto de pasos.
+This is what separates an agent from a plain LLM call: the model decides which
+tool to use and how many times, and the loop keeps going until it stops asking
+for tools or the step budget runs out.
 
-El cliente se inyecta para poder probar el loop sin gastar API.
+The client is injected so the loop can be tested without spending API credit.
 """
 from __future__ import annotations
 
@@ -14,10 +14,13 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
 from .config import settings
-from .retrieval import armar_contexto, buscar
+from .retrieval import build_context, search
 
 log = logging.getLogger(__name__)
 
+# The assistant answers in Spanish: that is the product's audience. The prompt
+# itself is written in Spanish so the model does not have to translate its own
+# instructions at inference time.
 SYSTEM = """Eres un asistente de información médica en español.
 
 Reglas no negociables:
@@ -31,169 +34,168 @@ Reglas no negociables:
 - Citas la fuente entre corchetes, p. ej. [1], cuando uses un fragmento.
 - Respondes en español, claro y breve.
 
-Usa buscar_informacion antes de responder cualquier pregunta clínica."""
+Usa search_knowledge_base antes de responder cualquier pregunta clínica."""
 
-HERRAMIENTAS: list[dict[str, Any]] = [
+TOOLS: list[dict[str, Any]] = [
     {
-        "name": "buscar_informacion",
+        "name": "search_knowledge_base",
         "description": (
-            "Busca en la base de conocimiento médico por similitud "
-            "semántica. Úsala siempre antes de responder algo clínico. Puedes llamarla "
-            "varias veces con reformulaciones distintas si la primera no trae lo necesario."
+            "Semantic search over the medical knowledge base. Always use it before "
+            "answering anything clinical. It may be called several times with "
+            "different phrasings if the first one does not return what is needed."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
-                "consulta": {
+                "query": {
                     "type": "string",
-                    "description": "Qué buscar, en lenguaje natural y con términos clínicos si aplica.",
+                    "description": "What to look for, in natural language, with clinical terms where they apply.",
                 }
             },
-            "required": ["consulta"],
+            "required": ["query"],
         },
     },
     {
-        "name": "consultar_historial_paciente",
+        "name": "get_patient_history",
         "description": (
-            "Devuelve padecimientos crónicos, alergias y medicación activa del paciente. "
-            "Úsala cuando la respuesta pueda cambiar por una alergia o una interacción."
+            "Returns the patient's chronic conditions, allergies and active medication. "
+            "Use it when the answer could change because of an allergy or an interaction."
         ),
         "input_schema": {
             "type": "object",
-            "properties": {"paciente_id": {"type": "string"}},
-            "required": ["paciente_id"],
+            "properties": {"patient_id": {"type": "string"}},
+            "required": ["patient_id"],
         },
     },
     {
-        "name": "agendar_recordatorio",
+        "name": "schedule_reminder",
         "description": (
-            "Agenda un recordatorio de seguimiento para el paciente. "
-            "Úsala solo si el paciente lo pide o si el seguimiento es parte de la indicación."
+            "Schedules a follow-up reminder for the patient. Use it only if the patient "
+            "asks for it or if follow-up is part of the guidance given."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
-                "paciente_id": {"type": "string"},
-                "mensaje": {"type": "string"},
-                "fecha_iso": {"type": "string", "description": "ISO 8601, p. ej. 2026-10-08T09:00:00-06:00"},
+                "patient_id": {"type": "string"},
+                "message": {"type": "string"},
+                "when_iso": {"type": "string", "description": "ISO 8601, e.g. 2026-10-08T09:00:00-06:00"},
             },
-            "required": ["paciente_id", "mensaje", "fecha_iso"],
+            "required": ["patient_id", "message", "when_iso"],
         },
     },
 ]
 
 
-class ClienteLLM(Protocol):
+class LLMClient(Protocol):
     def create(self, **kwargs) -> Any: ...
 
 
 @dataclass
-class Traza:
-    """Lo que hizo el agente. Sin esto no se puede depurar ni medir."""
-    pasos: int = 0
-    herramientas_usadas: list[str] = field(default_factory=list)
-    chunks_usados: int = 0
-    ms_busqueda: float = 0.0
-    tokens_entrada: int = 0
-    tokens_salida: int = 0
-    citas: list[str] = field(default_factory=list)
+class Trace:
+    """What the agent did. Without it there is nothing to debug or measure."""
+    steps: int = 0
+    tools_used: list[str] = field(default_factory=list)
+    chunks_used: int = 0
+    search_ms: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    citations: list[str] = field(default_factory=list)
 
 
-def _ejecutar_herramienta(nombre: str, args: dict, traza: Traza) -> str:
-    if nombre == "buscar_informacion":
-        resultados, ms = buscar(args["consulta"])
-        traza.ms_busqueda += ms
-        traza.chunks_usados += len(resultados)
-        traza.citas.extend(r.cita for r in resultados)
-        return armar_contexto(resultados)
+def _run_tool(name: str, args: dict, trace: Trace) -> str:
+    if name == "search_knowledge_base":
+        results, ms = search(args["query"])
+        trace.search_ms += ms
+        trace.chunks_used += len(results)
+        trace.citations.extend(r.citation for r in results)
+        return build_context(results)
 
-    if nombre == "consultar_historial_paciente":
-        # Punto de integración con el Postgres de MiMédico. Stub explícito:
-        # devolver datos inventados aquí sería peor que devolver vacío.
+    if name == "get_patient_history":
+        # Integration point with the host application's patient store. An
+        # explicit stub: returning made-up data here would be worse than empty.
         return json.dumps(
             {
-                "paciente_id": args["paciente_id"],
-                "estado": "no_implementado",
-                "nota": "Implementar contra tu propia base de pacientes.",
+                "patient_id": args["patient_id"],
+                "status": "not_implemented",
+                "note": "Wire this to your own patient store.",
             },
             ensure_ascii=False,
         )
 
-    if nombre == "agendar_recordatorio":
+    if name == "schedule_reminder":
         return json.dumps(
             {
-                "estado": "no_implementado",
-                "nota": "Implementar contra tu propio sistema de recordatorios.",
-                "recibido": args,
+                "status": "not_implemented",
+                "note": "Wire this to your own reminder system.",
+                "received": args,
             },
             ensure_ascii=False,
         )
 
-    return f"Herramienta desconocida: {nombre}"
+    return f"Unknown tool: {name}"
 
 
-def responder(
-    pregunta: str,
-    cliente: ClienteLLM,
-    paciente_id: str | None = None,
-    herramientas: list[dict] | None = None,
-    ejecutor: Callable[[str, dict, Traza], str] | None = None,
-) -> tuple[str, Traza]:
-    herramientas = herramientas if herramientas is not None else HERRAMIENTAS
-    ejecutor = ejecutor or _ejecutar_herramienta
-    traza = Traza()
+def answer(
+    question: str,
+    client: LLMClient,
+    patient_id: str | None = None,
+    tools: list[dict] | None = None,
+    runner: Callable[[str, dict, Trace], str] | None = None,
+) -> tuple[str, Trace]:
+    tools = tools if tools is not None else TOOLS
+    runner = runner or _run_tool
+    trace = Trace()
 
-    contenido_usuario = pregunta
-    if paciente_id:
-        contenido_usuario = f"[paciente_id: {paciente_id}]\n{pregunta}"
-    mensajes: list[dict[str, Any]] = [{"role": "user", "content": contenido_usuario}]
+    user_content = question
+    if patient_id:
+        user_content = f"[patient_id: {patient_id}]\n{question}"
+    messages: list[dict[str, Any]] = [{"role": "user", "content": user_content}]
 
     for _ in range(settings.max_agent_steps):
-        traza.pasos += 1
-        respuesta = cliente.create(
+        trace.steps += 1
+        response = client.create(
             model=settings.claude_model,
             max_tokens=1024,
             system=SYSTEM,
-            tools=herramientas,
-            messages=mensajes,
+            tools=tools,
+            messages=messages,
         )
 
-        uso = getattr(respuesta, "usage", None)
-        if uso is not None:
-            traza.tokens_entrada += getattr(uso, "input_tokens", 0) or 0
-            traza.tokens_salida += getattr(uso, "output_tokens", 0) or 0
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            trace.input_tokens += getattr(usage, "input_tokens", 0) or 0
+            trace.output_tokens += getattr(usage, "output_tokens", 0) or 0
 
-        bloques = list(respuesta.content)
-        usos = [b for b in bloques if getattr(b, "type", None) == "tool_use"]
+        blocks = list(response.content)
+        tool_uses = [b for b in blocks if getattr(b, "type", None) == "tool_use"]
 
-        if getattr(respuesta, "stop_reason", None) != "tool_use" or not usos:
-            texto = "".join(
-                getattr(b, "text", "") for b in bloques if getattr(b, "type", None) == "text"
+        if getattr(response, "stop_reason", None) != "tool_use" or not tool_uses:
+            text = "".join(
+                getattr(b, "text", "") for b in blocks if getattr(b, "type", None) == "text"
             )
-            return texto.strip(), traza
+            return text.strip(), trace
 
-        mensajes.append({"role": "assistant", "content": bloques})
+        messages.append({"role": "assistant", "content": blocks})
 
-        resultados_bloque = []
-        for u in usos:
-            traza.herramientas_usadas.append(u.name)
+        tool_results = []
+        for u in tool_uses:
+            trace.tools_used.append(u.name)
             try:
-                salida = ejecutor(u.name, dict(u.input), traza)
-            except Exception as exc:  # una herramienta caída no debe tirar la consulta
-                log.exception("herramienta %s falló", u.name)
-                salida = f"Error ejecutando {u.name}: {exc}"
-                resultados_bloque.append(
+                output = runner(u.name, dict(u.input), trace)
+            except Exception as exc:  # a failing tool must not kill the query
+                log.exception("tool %s failed", u.name)
+                tool_results.append(
                     {"type": "tool_result", "tool_use_id": u.id,
-                     "content": salida, "is_error": True}
+                     "content": f"Error running {u.name}: {exc}", "is_error": True}
                 )
                 continue
-            resultados_bloque.append(
-                {"type": "tool_result", "tool_use_id": u.id, "content": salida}
+            tool_results.append(
+                {"type": "tool_result", "tool_use_id": u.id, "content": output}
             )
-        mensajes.append({"role": "user", "content": resultados_bloque})
+        messages.append({"role": "user", "content": tool_results})
 
     return (
         "No pude completar la consulta en los pasos disponibles. "
         "Te recomiendo agendar una consulta con un médico.",
-        traza,
+        trace,
     )

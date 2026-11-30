@@ -1,4 +1,4 @@
-"""API HTTP del servicio. Es lo que consume tu chatbot o backend."""
+"""HTTP API. This is what your chatbot or backend consumes."""
 from __future__ import annotations
 
 import logging
@@ -10,20 +10,20 @@ from fastapi import Body, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from . import db
-from .agent import responder
+from .agent import answer
 from .config import settings
 from .embeddings import get_embedder
-from .ingest import ingestar
-from .retrieval import buscar
+from .ingest import ingest
+from .retrieval import search
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 log = logging.getLogger("rag")
 
 
 @lru_cache(maxsize=1)
-def cliente_claude():
+def claude_client():
     if not settings.anthropic_api_key:
-        raise HTTPException(503, "ANTHROPIC_API_KEY no configurada")
+        raise HTTPException(503, "ANTHROPIC_API_KEY is not configured")
     from anthropic import Anthropic
 
     return Anthropic(api_key=settings.anthropic_api_key).messages
@@ -31,120 +31,120 @@ def cliente_claude():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    db.inicializar(settings.embedding_dim)
-    db.verificar_dimension(settings.embedding_dim)
-    # Cargar el modelo al arrancar, no en la primera request: si no, el primer
-    # usuario paga ~2 s de carga del modelo.
+    db.initialize(settings.embedding_dim)
+    db.check_dimension(settings.embedding_dim)
+    # Load the model at startup, not on the first request: otherwise the first
+    # user pays ~2 s of model loading.
     get_embedder()
-    log.info("listo | embedder=%s dim=%s", settings.embedder, settings.embedding_dim)
+    log.info("ready | embedder=%s dim=%s", settings.embedder, settings.embedding_dim)
     yield
 
 
-app = FastAPI(title="RAG Médico en Español", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Spanish Medical RAG", version="1.0.0", lifespan=lifespan)
 
 
-class DocumentoIn(BaseModel):
-    titulo: str
-    fuente: str = Field(description="Identificador único; reingestar reemplaza sus chunks")
+class DocumentIn(BaseModel):
+    title: str
+    source: str = Field(description="Unique identifier; re-ingesting replaces its chunks")
     markdown: str
 
 
-class ConsultaIn(BaseModel):
-    pregunta: str
-    paciente_id: str | None = None
+class QueryIn(BaseModel):
+    question: str
+    patient_id: str | None = None
 
 
-@app.get("/salud")
-def salud():
-    with db.conexion() as conn, conn.cursor() as cur:
+@app.get("/health")
+def health():
+    with db.connection() as conn, conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM rag.chunks")
         chunks = cur.fetchone()[0]
     return {
         "ok": True,
         "embedder": settings.embedder,
-        "modelo": settings.embedding_model,
+        "model": settings.embedding_model,
         "dim": settings.embedding_dim,
         "chunks": chunks,
     }
 
 
-@app.post("/ingestar")
-def endpoint_ingestar(doc: DocumentoIn):
-    return ingestar(doc.titulo, doc.fuente, doc.markdown)
+@app.post("/ingest")
+def ingest_endpoint(doc: DocumentIn):
+    return ingest(doc.title, doc.source, doc.markdown)
 
 
-@app.post("/buscar")
-def endpoint_buscar(pregunta: str = Body(..., embed=True), top_k: int | None = None):
-    """Búsqueda cruda, sin LLM. Útil para evaluar el retrieval por separado:
-    si el chunk correcto no aparece aquí, el problema no es el prompt."""
-    resultados, ms = buscar(pregunta, top_k)
+@app.post("/search")
+def search_endpoint(question: str = Body(..., embed=True), top_k: int | None = None):
+    """Raw retrieval, no LLM. Useful for evaluating retrieval on its own: if the
+    right chunk does not show up here, the problem is not the prompt."""
+    results, ms = search(question, top_k)
     return {
-        "ms_busqueda": round(ms, 2),
-        "resultados": [
-            {"cita": r.cita, "distancia": round(r.distancia, 4), "texto": r.texto}
-            for r in resultados
+        "search_ms": round(ms, 2),
+        "results": [
+            {"citation": r.citation, "distance": round(r.distance, 4), "text": r.text}
+            for r in results
         ],
     }
 
 
-@app.post("/consultar")
-def endpoint_consultar(entrada: ConsultaIn):
+@app.post("/query")
+def query_endpoint(payload: QueryIn):
     t0 = time.perf_counter()
-    texto, traza = responder(entrada.pregunta, cliente_claude(), entrada.paciente_id)
-    ms_total = (time.perf_counter() - t0) * 1000
+    text, trace = answer(payload.question, claude_client(), payload.patient_id)
+    total_ms = (time.perf_counter() - t0) * 1000
 
-    with db.conexion() as conn:
+    with db.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO rag.consultas
-                    (pregunta, ms_busqueda, ms_total, chunks_usados, pasos_agente,
-                     tokens_entrada, tokens_salida)
+                INSERT INTO rag.queries
+                    (question, search_ms, total_ms, chunks_used, agent_steps,
+                     input_tokens, output_tokens)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
-                    entrada.pregunta, int(traza.ms_busqueda), int(ms_total),
-                    traza.chunks_usados, traza.pasos,
-                    traza.tokens_entrada, traza.tokens_salida,
+                    payload.question, int(trace.search_ms), int(total_ms),
+                    trace.chunks_used, trace.steps,
+                    trace.input_tokens, trace.output_tokens,
                 ),
             )
         conn.commit()
 
     return {
-        "respuesta": texto,
-        "metricas": {
-            "ms_total": round(ms_total, 1),
-            "ms_busqueda": round(traza.ms_busqueda, 1),
-            "pasos_agente": traza.pasos,
-            "herramientas": traza.herramientas_usadas,
-            "chunks_usados": traza.chunks_usados,
-            "tokens_entrada": traza.tokens_entrada,
-            "tokens_salida": traza.tokens_salida,
+        "answer": text,
+        "metrics": {
+            "total_ms": round(total_ms, 1),
+            "search_ms": round(trace.search_ms, 1),
+            "agent_steps": trace.steps,
+            "tools": trace.tools_used,
+            "chunks_used": trace.chunks_used,
+            "input_tokens": trace.input_tokens,
+            "output_tokens": trace.output_tokens,
         },
-        "fuentes": sorted(set(traza.citas)),
+        "sources": sorted(set(trace.citations)),
     }
 
 
-@app.get("/metricas")
-def metricas():
-    """Percentiles reales. Estos son los números que se citan en entrevista."""
-    with db.conexion() as conn, conn.cursor() as cur:
+@app.get("/metrics")
+def metrics():
+    """Real percentiles. These are the numbers worth quoting."""
+    with db.connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             SELECT count(*),
-                   percentile_disc(0.5) WITHIN GROUP (ORDER BY ms_total),
-                   percentile_disc(0.95) WITHIN GROUP (ORDER BY ms_total),
-                   percentile_disc(0.5) WITHIN GROUP (ORDER BY ms_busqueda),
-                   avg(tokens_entrada)::int, avg(tokens_salida)::int
-            FROM rag.consultas
+                   percentile_disc(0.5) WITHIN GROUP (ORDER BY total_ms),
+                   percentile_disc(0.95) WITHIN GROUP (ORDER BY total_ms),
+                   percentile_disc(0.5) WITHIN GROUP (ORDER BY search_ms),
+                   avg(input_tokens)::int, avg(output_tokens)::int
+            FROM rag.queries
             """
         )
-        n, p50, p95, p50_busq, t_in, t_out = cur.fetchone()
+        n, p50, p95, p50_search, t_in, t_out = cur.fetchone()
     return {
-        "consultas": n,
-        "ms_total_p50": p50,
-        "ms_total_p95": p95,
-        "ms_busqueda_p50": p50_busq,
-        "tokens_entrada_promedio": t_in,
-        "tokens_salida_promedio": t_out,
+        "queries": n,
+        "total_ms_p50": p50,
+        "total_ms_p95": p95,
+        "search_ms_p50": p50_search,
+        "avg_input_tokens": t_in,
+        "avg_output_tokens": t_out,
     }

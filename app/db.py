@@ -1,8 +1,8 @@
-"""Pool de conexiones y schema.
+"""Connection pool and schema.
 
-El schema se crea solo si no existe, de forma idempotente, para que el servicio
-pueda arrancar contra un Postgres limpio sin un paso de migración manual.
-Todo vive en el esquema `rag` para no tocar las tablas de MiMédico.
+The schema is created idempotently if missing, so the service can start
+against a clean Postgres with no manual migration step. Everything lives in
+the `rag` schema so it does not collide with the host application's tables.
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def get_pool() -> ConnectionPool:
 
 
 @contextmanager
-def conexion():
+def connection():
     with get_pool().connection() as conn:
         yield conn
 
@@ -34,67 +34,68 @@ def conexion():
 DDL = """
 CREATE SCHEMA IF NOT EXISTS rag;
 
-CREATE TABLE IF NOT EXISTS rag.documentos (
+CREATE TABLE IF NOT EXISTS rag.documents (
     id          BIGSERIAL PRIMARY KEY,
-    titulo      TEXT NOT NULL,
-    fuente      TEXT NOT NULL,
-    creado_en   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (fuente)
+    title       TEXT NOT NULL,
+    source      TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (source)
 );
 
 CREATE TABLE IF NOT EXISTS rag.chunks (
-    id            BIGSERIAL PRIMARY KEY,
-    documento_id  BIGINT NOT NULL REFERENCES rag.documentos(id) ON DELETE CASCADE,
-    orden         INT NOT NULL,
-    encabezado    TEXT,
-    texto         TEXT NOT NULL,
-    embedding     vector({dim}) NOT NULL,
-    UNIQUE (documento_id, orden)
+    id           BIGSERIAL PRIMARY KEY,
+    document_id  BIGINT NOT NULL REFERENCES rag.documents(id) ON DELETE CASCADE,
+    ordinal      INT NOT NULL,
+    heading      TEXT,
+    content      TEXT NOT NULL,
+    embedding    vector({dim}) NOT NULL,
+    UNIQUE (document_id, ordinal)
 );
 
--- Log de consultas. Sin esto no hay forma de saber la latencia real ni el costo
--- por consulta, y son justo los números que hay que poder citar.
-CREATE TABLE IF NOT EXISTS rag.consultas (
-    id              BIGSERIAL PRIMARY KEY,
-    pregunta        TEXT NOT NULL,
-    ms_busqueda     INT,
-    ms_total        INT,
-    chunks_usados   INT,
-    pasos_agente    INT,
-    tokens_entrada  INT,
-    tokens_salida   INT,
-    creado_en       TIMESTAMPTZ NOT NULL DEFAULT now()
+-- Query log. Without it there is no way to know real latency or cost per
+-- query, and those are exactly the numbers worth being able to quote.
+CREATE TABLE IF NOT EXISTS rag.queries (
+    id             BIGSERIAL PRIMARY KEY,
+    question       TEXT NOT NULL,
+    search_ms      INT,
+    total_ms       INT,
+    chunks_used    INT,
+    agent_steps    INT,
+    input_tokens   INT,
+    output_tokens  INT,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 """
 
-# HNSW sobre distancia coseno.
-#   Se usa HNSW y no IVFFlat porque IVFFlat necesita que la tabla ya tenga datos
-#   representativos para entrenar las listas; HNSW se construye incremental y no
-#   degrada cuando se ingesta contenido nuevo poco a poco, que es el caso aquí.
-#   Costo: más RAM y escritura más lenta. A este volumen no importa.
-DDL_INDICE = """
+# HNSW over cosine distance.
+#   HNSW rather than IVFFlat because IVFFlat needs representative data up front
+#   to train its lists; HNSW builds incrementally and does not degrade as new
+#   content is ingested little by little, which is the case here.
+#   Cost: more RAM and slower writes. Irrelevant at this volume.
+DDL_INDEX = """
 CREATE INDEX IF NOT EXISTS chunks_embedding_hnsw
     ON rag.chunks USING hnsw (embedding vector_cosine_ops);
 """
 
 
-def inicializar(dim: int) -> None:
-    with conexion() as conn:
+def initialize(dim: int) -> None:
+    with connection() as conn:
         with conn.cursor() as cur:
             cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
             cur.execute(DDL.format(dim=dim))
-            cur.execute(DDL_INDICE)
+            cur.execute(DDL_INDEX)
         conn.commit()
-    log.info("schema rag listo (dim=%s)", dim)
+    log.info("rag schema ready (dim=%s)", dim)
 
 
-def verificar_dimension(dim: int) -> None:
-    """Falla al arrancar si el schema existente tiene otra dimensión.
+def check_dimension(dim: int) -> None:
+    """Fails at startup if the existing schema has a different dimension.
 
-    Cambiar de modelo de embeddings cambia la dimensión. Sin esta verificación
-    el INSERT fallaría en caliente, a mitad de una ingesta, en vez de al arrancar.
+    Changing the embedding model changes the dimension. Without this check the
+    INSERT would fail at runtime, halfway through an ingestion, instead of at
+    startup.
     """
-    with conexion() as conn, conn.cursor() as cur:
+    with connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             SELECT a.atttypmod
@@ -104,10 +105,10 @@ def verificar_dimension(dim: int) -> None:
             WHERE n.nspname = 'rag' AND c.relname = 'chunks' AND a.attname = 'embedding'
             """
         )
-        fila = cur.fetchone()
-    if fila and fila[0] not in (-1, dim):
+        row = cur.fetchone()
+    if row and row[0] not in (-1, dim):
         raise RuntimeError(
-            f"La tabla rag.chunks tiene vector({fila[0]}) pero EMBEDDING_DIM={dim}. "
-            "Cambiaste de modelo: hay que reingestar. "
-            "DROP TABLE rag.chunks; y volver a correr /ingestar."
+            f"rag.chunks holds vector({row[0]}) but EMBEDDING_DIM={dim}. "
+            "You changed models: the content must be re-ingested. "
+            "DROP TABLE rag.chunks; then call /ingest again."
         )

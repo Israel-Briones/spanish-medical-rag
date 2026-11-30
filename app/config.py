@@ -1,16 +1,16 @@
-"""Configuración por variables de entorno. Nada hardcodeado."""
+"""Configuration via environment variables. Nothing hardcoded."""
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    # Postgres (el mismo que ya usa MiMédico, o Supabase)
+    # Postgres with the pgvector extension.
     database_url: str = "postgresql://postgres@localhost:5432/postgres"
 
     # Embeddings.
-    #   EMBEDDER=fastembed  -> modelo real, descarga de HuggingFace la 1a vez
-    #   EMBEDDER=hashing    -> determinista, sin descarga. Para tests y CI.
+    #   EMBEDDER=fastembed  -> real model, downloaded from HuggingFace on first run
+    #   EMBEDDER=hashing    -> deterministic, no download. For tests and CI.
     embedder: str = "fastembed"
     embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
     embedding_dim: int = 384
@@ -22,8 +22,8 @@ class Settings(BaseSettings):
 
     # Retrieval
     top_k: int = 5
-    # Distancia coseno máxima aceptada. 0 = idéntico, 2 = opuesto.
-    # Arriba de este umbral el chunk se descarta en vez de meter ruido al prompt.
+    # Maximum accepted cosine distance. 0 = identical, 2 = opposite.
+    # Above this threshold a chunk is dropped rather than adding noise to the prompt.
     max_distance: float = 0.75
 
     chunk_chars: int = 900

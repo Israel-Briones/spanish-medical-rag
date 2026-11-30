@@ -1,5 +1,5 @@
-# Entorno de desarrollo local: Postgres con pgvector + el servicio.
-# `docker compose up --build` y ya hay con qué trabajar sin tocar producción.
+# Local development environment: Postgres with pgvector + the service.
+# `docker compose up --build` and you have something to work against.
 
 services:
   db:
@@ -8,9 +8,9 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: ragmedico
     ports:
-      - "5433:5432"   # 5433 afuera para no chocar con un Postgres local
+      - "5433:5432"   # 5433 outside so it does not clash with a local Postgres
     volumes:
-      - datos_pg:/var/lib/postgresql/data
+      - pg_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d ragmedico"]
       interval: 5s
@@ -30,7 +30,7 @@ services:
       - "8000:8000"
     depends_on:
       db:
-        condition: service_healthy   # sin esto la API arranca antes que el DB y muere
+        condition: service_healthy   # without this the API starts before the DB and dies
 
 volumes:
-  datos_pg:
+  pg_data:

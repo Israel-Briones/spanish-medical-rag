@@ -21,8 +21,8 @@ your chatbot / backend
      HNSW index
 ```
 
-> The API, the prompts and the seed content are in Spanish by design — the
-> target users are Spanish-speaking. Code comments are in Spanish as well.
+> Code, API and comments are in English. The system prompt and the seed content
+> stay in Spanish on purpose: that is the language the assistant answers in.
 
 ## What it does
 
@@ -30,11 +30,11 @@ your chatbot / backend
    them and stores them in `pgvector`. Idempotent per source.
 2. **Retrieval** — cosine distance search with an HNSW index, top-k with a
    distance threshold that drops irrelevant matches.
-3. **Agent** — a tool-calling loop on Claude with three tools (search the
-   knowledge base, look up patient history, schedule a reminder). The model
+3. **Agent** — a tool-calling loop on Claude with three tools
+   (`search_knowledge_base`, `get_patient_history`, `schedule_reminder`). The model
    decides which to use and how often; the loop stops at 6 steps.
 4. **Metrics** — every query logs latency, chunks used, agent steps and tokens.
-   `/metricas` returns p50 and p95.
+   `/metrics` returns p50 and p95.
 
 ## Design decisions
 
@@ -97,7 +97,7 @@ embedder=hashing dim=384
 [ok] vector search: 3.4 ms, 5 results, monotonic order
 [--] retrieval quality: SKIPPED (requires EMBEDDER=fastembed)
 [ok] off-topic threshold
-[ok] agent: 2 steps, tools=['buscar_informacion'], chunks=5, tokens=200/100
+[ok] agent: 2 steps, tools=['search_knowledge_base'], chunks=5, tokens=200/100
 [ok] step budget respected: stopped at 6
 [ok] failing tool degrades to an error tool_result
 [ok] empty context is explicit
@@ -128,23 +128,23 @@ uvicorn app.main:app --reload
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/salud` | Health: active model, chunks loaded |
-| POST | `/ingestar` | Ingest a Markdown document |
-| POST | `/buscar` | Raw retrieval, no LLM |
-| POST | `/consultar` | RAG + agent, final answer |
-| GET | `/metricas` | p50 / p95 latency and tokens |
+| GET | `/health` | Active model, chunks loaded |
+| POST | `/ingest` | Ingest a Markdown document |
+| POST | `/search` | Raw retrieval, no LLM |
+| POST | `/query` | RAG + agent, final answer |
+| GET | `/metrics` | p50 / p95 latency and tokens |
 
-`/buscar` exists so retrieval can be evaluated on its own: if the right chunk
+`/search` exists so retrieval can be evaluated on its own: if the right chunk
 does not show up there, the problem is not the prompt.
 
 ```bash
-curl -X POST localhost:8000/ingestar -H 'Content-Type: application/json' \
+curl -X POST localhost:8000/ingest -H 'Content-Type: application/json' \
   -d @- <<'JSON'
-{"titulo":"Guía","fuente":"seed/contenido_medico.md","markdown":"# Fiebre\n..."}
+{"title":"Guía","source":"seed/contenido_medico.md","markdown":"# Fiebre\n..."}
 JSON
 
-curl -X POST localhost:8000/consultar -H 'Content-Type: application/json' \
-  -d '{"pregunta":"¿cuánto paracetamol puedo tomar?","paciente_id":"123"}'
+curl -X POST localhost:8000/query -H 'Content-Type: application/json' \
+  -d '{"question":"¿cuánto paracetamol puedo tomar?","patient_id":"123"}'
 ```
 
 ## Deploying to AWS
