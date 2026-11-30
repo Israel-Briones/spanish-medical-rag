@@ -1,0 +1,36 @@
+# Entorno de desarrollo local: Postgres con pgvector + el servicio.
+# `docker compose up --build` y ya hay con qué trabajar sin tocar producción.
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: ragmedico
+    ports:
+      - "5433:5432"   # 5433 afuera para no chocar con un Postgres local
+    volumes:
+      - datos_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ragmedico"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/ragmedico
+      EMBEDDER: fastembed
+      EMBEDDING_MODEL: sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+      EMBEDDING_DIM: "384"
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      MAX_DISTANCE: "0.75"
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy   # sin esto la API arranca antes que el DB y muere
+
+volumes:
+  datos_pg:
